@@ -1,0 +1,925 @@
+Option Explicit  '変数の宣言を必須にする
+
+'================================================================
+' SOLIDWORKS 図面検索・類別管理マクロ
+' UserForm統合版 v1.2.8（非表示参照モデルの保存確認を自動承認・日本語コメント付き）
+'
+' 本ファイルの内容をUserForm「frmDrawingClassification」のコード画面に貼り付ける
+' 起動用の main() のみ標準モジュールに置く（basファイルの取込みは不要）
+'
+' 注意：類別変更・クリアで元の部品・アセンブリ・図面を上書き保存する
+' 必ずテスト用コピーで動作を検証する
+'================================================================
+
+
+'================ 1. UserFormとボタン処理 ================
+
+'============================================================
+' 本コードはUserForm「frmDrawingClassification」のコード画面に貼り付ける
+' 必要なコントロール名は導入手順.txtを参照
+'============================================================
+Private mPaths As Collection  '検索済み図面のフルパス一覧
+Private mBusy As Boolean  '多重実行を防ぐフラグ
+Private mSearchStartDocs As Object '図面検索前から開いていた文書
+Private mSearchLoadedDocs As Object '図面検索によって新たに読み込まれた文書
+Private Const DC_CONFIG_PATH As String = "C:\Users\nnbmk\Documents\SolidWorks\20261116_印刷マクロ検討\v01\settings.csv"  '設定CSVの固定パス
+Private Const DC_PROP_NAME As String = "類別"  '操作対象のユーザー定義プロパティ名
+Private DCSearchFolder As String
+Private DCLogFolder As String
+Private DCRunId As String
+Private DCBomScanErrors As Long
+Private mLogWarningShown As Boolean
+
+Private Sub UserForm_Initialize()  'フォーム起動時の初期設定
+    Dim errText As String
+    DCSetRunId  'この起動に固有のログIDを作成
+    Set mPaths = New Collection  '検索結果を初期化
+    mBusy = False
+    Set mSearchStartDocs = Nothing
+    Set mSearchLoadedDocs = Nothing
+    Me.Caption = "Drawing Classification Manager"  '画面タイトルを設定
+    Me.tbSearchFileNames.MultiLine = True  '図番を複数行で入力可能にする
+    Me.tbSearchFileNames.EnterKeyBehavior = True  'Enterキーで改行できるようにする
+    Me.tbSearchFileNames.ScrollBars = fmScrollBarsVertical
+    Me.tbSearchResults.MultiLine = True
+    Me.tbSearchResults.Locked = True  '検索結果の編集を禁止
+    Me.tbSearchResults.TabStop = False
+    Me.tbSearchResults.WordWrap = False  '図番の折り返しを禁止
+    Me.tbSearchResults.ScrollBars = fmScrollBarsVertical
+    Me.btnApplyClassification.enabled = False  '検索前は変更ボタンを無効化
+    Me.btnClearClassification.enabled = False  '検索前はクリアボタンを無効化
+    Me.tbClassification.value = ""
+    Me.lblProgressBar.Width = 0  '進捗バーをゼロ幅にする
+    DCProgress 0, 0, "待機中"  '進捗表示を初期化
+    If DCLoadSettings(errText) Then  '設定CSVを読み込む
+        Me.tbSearchFolder.value = DCSearchFolder  '検索先の初期値を表示
+    Else
+        Me.tbSearchFolder.value = DCSearchFolder
+        MsgBox errText & vbCrLf & _
+               "設定CSVを修正してください。", vbExclamation
+    End If
+End Sub
+
+Private Sub btnSearch_Click()  '図面検索ボタンの処理
+    Dim swApp As SldWorks.SldWorks
+    Dim ok As Boolean, textOut As String, p As Variant
+    Dim afterDocs As Object '検索終了後の文書一覧
+    If mBusy Then Exit Sub
+    If Len(Trim$(Me.tbSearchFolder.value)) = 0 Then  '検索フォルダの入力確認
+        MsgBox "検索フォルダを入力してください", vbExclamation
+        Exit Sub
+    End If
+    Set mPaths = New Collection  '前回の検索結果を破棄
+    Set mSearchStartDocs = Nothing: Set mSearchLoadedDocs = Nothing '前回の文書情報を消去
+    Me.tbSearchResults.value = ""
+    Me.btnApplyClassification.enabled = False
+    Me.btnClearClassification.enabled = False
+    mBusy = True  '処理中フラグを設定
+    DCSetButtons False  '操作ボタンを一時無効化
+    On Error GoTo Failed
+    Set swApp = Application.SldWorks  '現在のSOLIDWORKSを取得
+    Set mSearchStartDocs = DCCaptureOpenDocs(swApp) '検索開始前の文書を保護対象として記録
+    ok = DCSearchDrawings(swApp, Trim$(CStr(Me.tbSearchFolder.value)), _
+                          CStr(Me.tbSearchFileNames.value), mPaths, Me)
+    If ok Then
+        Set mSearchLoadedDocs = DCNewDictionary() '検索で新規に読み込まれたモデルを識別
+        Set afterDocs = DCCaptureOpenDocs(swApp)
+        For Each p In afterDocs.Keys
+            If Not mSearchStartDocs.Exists(CStr(p)) Then mSearchLoadedDocs(CStr(p)) = True
+        Next p
+    Else
+        Set mPaths = New Collection
+        Set mSearchStartDocs = Nothing: Set mSearchLoadedDocs = Nothing
+    End If
+    For Each p In mPaths  '検索された図面を順に表示
+        If Len(textOut) > 0 Then textOut = textOut & vbCrLf
+        textOut = textOut & DCGetBaseName(CStr(p))  '拡張子なしの図番を追加
+    Next p
+    Me.tbSearchResults.value = textOut
+    If ok Then MsgBox "検索結果: " & mPaths.Count & "件", vbInformation  'ヒット件数を通知
+Finish:
+    mBusy = False
+    DCSetButtons True
+    Exit Sub
+Failed:
+    DCLog "SEARCH", "ERROR", "", "", "", "", "", "ERROR", _
+          Err.number & ": " & Err.Description
+    MsgBox "検索エラー: " & Err.Description, vbExclamation
+    Set mPaths = New Collection
+    Set mSearchStartDocs = Nothing: Set mSearchLoadedDocs = Nothing
+    Resume Finish
+End Sub
+
+Private Sub btnApplyClassification_Click()  '類別変更ボタンの処理
+    If Len(CStr(Me.tbClassification.value)) = 0 Then
+        MsgBox "変更する類別を入力してください。" & vbCrLf & _
+               "空欄にする場合は『類別クリア』を使用してください。", vbExclamation
+        Exit Sub
+    End If
+    DCStartClassification "APPLY", CStr(Me.tbClassification.value)  '指定値で一括変更を開始
+End Sub
+
+Private Sub btnClearClassification_Click()
+    DCStartClassification "CLEAR", ""
+End Sub
+
+Private Sub DCStartClassification(ByVal actionName As String, ByVal newValue As String)  '変更とクリアに共通の実行処理
+    Dim prompt As String, swApp As SldWorks.SldWorks
+    If mBusy Then Exit Sub
+    If mPaths Is Nothing Then Exit Sub
+    If mPaths.Count = 0 Then Exit Sub
+    prompt = "操作: " & IIf(actionName = "CLEAR", "類別クリア", "類別変更") & vbCrLf & _
+             "対象図面: " & mPaths.Count & "件" & vbCrLf & _
+             "新しい類別: [" & newValue & "]" & vbCrLf & vbCrLf & _
+             "元のSLDPRT / SLDASMとSLDDRWを上書き保存します。実行しますか？"
+    If MsgBox(prompt, vbYesNo + vbExclamation) <> vbYes Then Exit Sub  '上書き保存について実行確認
+    mBusy = True
+    DCSetButtons False
+    On Error GoTo Failed
+    Set swApp = Application.SldWorks
+    DCApplyBatch swApp, mPaths, newValue, actionName, Me  '対象モデルを順番に変更・保存
+Finish:
+    mBusy = False
+    DCSetButtons True
+    Exit Sub
+Failed:
+    MsgBox "実行エラー: " & Err.number & " / " & Err.Description, vbCritical
+    Resume Finish
+End Sub
+
+Private Sub DCSetButtons(ByVal enabled As Boolean)  'ボタンの有効状態を一括切替
+    Me.btnSearch.enabled = enabled
+    Me.btnApplyClassification.enabled = enabled And mPaths.Count > 0  '検索結果があれば変更可能
+    Me.btnClearClassification.enabled = enabled And mPaths.Count > 0
+End Sub
+
+
+Public Sub DCProgress(ByVal completed As Long, ByVal total As Long, _
+                      ByVal statusText As String)
+
+    Dim rate As Double, maxWidth As Single '進捗率とバー最大幅
+
+    If total > 0 Then rate = completed / total Else rate = 0 '進捗率を計算
+    If rate < 0 Then rate = 0 '下限を0%に設定
+    If rate > 1 Then rate = 1 '上限を100%に設定
+
+    With Me.lblProgressBar
+        .Caption = "" 'バーの文字を消す
+        .BackStyle = fmBackStyleOpaque '背景色を表示する
+        .BackColor = RGB(0, 160, 90) '緑色
+        .Height = 12 'バーの高さ
+        maxWidth = Me.fraProgress.Width - .Left - 12 '最大幅を計算
+        If maxWidth < 0 Then maxWidth = 0
+        .Width = CSng(maxWidth * rate) '進捗率に応じて幅を変更
+    End With
+
+    Me.lblProgressCount.Caption = completed & " / " & total & _
+                                  " (" & Format$(rate, "0%") & ")" '件数表示
+    Me.lblProgressStatus.Caption = statusText '処理内容表示
+
+    Me.Repaint '画面を再描画
+    DoEvents '画面更新を反映
+
+End Sub
+
+
+Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer) 'フォームを閉じる際の処理
+    If mBusy Then
+        Cancel = True '処理中はフォームを閉じない
+        MsgBox "処理中はフォームを閉じることができません", vbExclamation
+    End If
+End Sub
+
+
+
+'================ 2. 共通処理・CSVログ ================
+
+'============================================================
+' 図番の正規化・設定ファイル・CSVログなどの共通処理
+'============================================================
+Public Function DCNormalizeNumber(ByVal s As String) As String  '入力図番の表記ゆれを除去
+    s = Replace(s, " ", "")
+    s = Replace(s, ChrW$(12288), "")
+    s = Replace(s, vbTab, "")
+    s = Replace(s, vbCr, "")
+    s = Replace(s, vbLf, "")
+    s = Replace(s, ChrW$(160), "")
+    If UCase$(Right$(s, 7)) = ".SLDDRW" Then s = Left$(s, Len(s) - 7)  '末尾の図面拡張子を除去
+    DCNormalizeNumber = Trim$(s)
+End Function
+
+Public Function DCNewDictionary() As Object  '大文字小文字を区別しない辞書を作成
+    Dim d As Object
+    Set d = CreateObject("Scripting.Dictionary")
+    d.CompareMode = vbTextCompare
+    Set DCNewDictionary = d
+End Function
+
+Public Function DCGetBaseName(ByVal path As String) As String
+    DCGetBaseName = CreateObject("Scripting.FileSystemObject").GetBaseName(path)  '拡張子を除いたファイル名を取得
+End Function
+
+Public Function DCLoadSettings(ByRef errorText As String) As Boolean  '設定CSVから検索先とログ先を取得
+    Dim fso As Object, h As Integer, s As String, p As Long
+    Dim key As String, value As String
+    On Error GoTo Failed
+    DCSearchFolder = "": DCLogFolder = ""
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If Not fso.FileExists(DC_CONFIG_PATH) Then  '設定CSVの存在を確認
+        errorText = "設定CSVが存在しません: " & DC_CONFIG_PATH
+        Exit Function
+    End If
+    h = FreeFile
+    Open DC_CONFIG_PATH For Input As #h  '設定CSVを読み込み用に開く
+    Do Until EOF(h)
+        Line Input #h, s  'CSVから1行読み込む
+        p = InStr(1, s, ",", vbBinaryCompare)
+        If p > 0 Then
+            key = Trim$(Replace(Left$(s, p - 1), ChrW$(&HFEFF), ""))
+            value = DCUnquote(Trim$(Mid$(s, p + 1)))
+            Select Case UCase$(key)
+                Case "SEARCHFOLDER": DCSearchFolder = value
+                Case "LOGFOLDER": DCLogFolder = value
+            End Select
+        End If
+    Loop
+    Close #h
+    If Len(DCSearchFolder) = 0 Or Len(DCLogFolder) = 0 Then
+        errorText = "SearchFolder / LogFolder が設定されていません。"
+        Exit Function
+    End If
+    If Not fso.FolderExists(DCSearchFolder) Then
+        errorText = "SearchFolderが存在しません: " & DCSearchFolder
+        Exit Function
+    End If
+    If Not fso.FolderExists(DCLogFolder) Then
+        DCCreateFolders fso, DCLogFolder
+    End If
+    DCLoadSettings = True
+    Exit Function
+Failed:
+    errorText = "設定CSV読込失敗: " & Err.number & " / " & Err.Description
+    On Error Resume Next
+    Close #h
+End Function
+
+Private Function DCUnquote(ByVal s As String) As String
+    If Len(s) >= 2 And Left$(s, 1) = """" And Right$(s, 1) = """" Then
+        s = Mid$(s, 2, Len(s) - 2)
+        s = Replace(s, """""", """")
+    End If
+    DCUnquote = s
+End Function
+
+Public Sub DCSetRunId()
+    ' マクロ起動中のログには共通の実行IDを使用する
+    DCRunId = Format$(Now, "yyyymmdd_hhnnss")  'マクロ起動時の日時をIDにする
+End Sub
+
+Private Function DCCsvField(ByVal value As String) As String
+    DCCsvField = """" & Replace(value, """", """""") & """"  'CSV用に引用符をエスケープ
+End Function
+
+Public Sub DCLog(ByVal action As String, ByVal level As String, _
+                 ByVal drawingPath As String, ByVal modelPath As String, _
+                 ByVal configuration As String, ByVal beforeValue As String, _
+                 ByVal afterValue As String, ByVal status As String, _
+                 ByVal message As String, Optional ByVal parentDrawing As String = "", _
+                 Optional ByVal depth As Long = 0)
+    Dim fso As Object, h As Integer, filePath As String
+    Dim fields As Variant, entry As String, i As Long
+    On Error GoTo Failed
+    If Len(DCLogFolder) = 0 Then Exit Sub
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If Not fso.FolderExists(DCLogFolder) Then Err.Raise vbObjectError + 100, , "ログ保存先が存在しません"  '書込み先の存在確認
+    filePath = fso.BuildPath(DCLogFolder, Format$(Date, "yyyymm") & "_log.csv")  '年月ごとのCSV名を生成
+    h = FreeFile
+    Open filePath For Append As #h  'CSVを追記モードで開く
+    If LOF(h) = 0 Then
+        Print #h, "Timestamp,RunID,Action,Level,DrawingPath,ModelPath,Configuration,BeforeValue,AfterValue,Status,Message,ParentDrawing,Depth"  'ヘッダー行を出力
+    End If
+    fields = Array(Format$(Now, "yyyy/mm/dd hh:nn:ss"), DCRunId, action, level, _
+                   drawingPath, modelPath, configuration, beforeValue, afterValue, _
+                   status, message, parentDrawing, CStr(depth))
+    entry = ""
+    For i = LBound(fields) To UBound(fields)
+        If i > LBound(fields) Then entry = entry & ","
+        entry = entry & DCCsvField(CStr(fields(i)))  '列値をCSV形式に整形
+    Next i
+    Print #h, entry  '1行をCSVに書き込む
+    Close #h
+    Exit Sub
+Failed:
+    Debug.Print "LOG ERROR: " & Err.number & " / " & Err.Description
+    If Not mLogWarningShown Then
+        mLogWarningShown = True
+        MsgBox "CSVログを保存できません: " & Err.Description, vbExclamation
+    End If
+    On Error Resume Next
+    Close #h
+End Sub
+
+Public Function DCCaptureOpenDocs(ByVal swApp As SldWorks.SldWorks) As Object  '現在開かれている文書を記録
+    Dim d As Object, arr As Variant, item As Variant
+    Dim doc As SldWorks.ModelDoc2, p As String
+    Set d = DCNewDictionary()
+    arr = swApp.GetDocuments  '開いている全SOLIDWORKS文書を取得
+    If IsArray(arr) Then
+        For Each item In arr
+            Set doc = item
+            p = doc.GetPathName
+            If Len(p) > 0 Then d(p) = True
+        Next item
+    End If
+    Set DCCaptureOpenDocs = d
+End Function
+
+Public Sub DCCloseTransientDocs(ByVal swApp As SldWorks.SldWorks, ByVal beforeDocs As Object)  '新たに開いた文書だけ閉じる
+    ' この処理を開始する前に開いていなかった文書だけを閉じる
+    Dim allDocs As Variant, item As Variant, doc As SldWorks.ModelDoc2
+    Dim paths As Collection, p As Variant, k As Long
+    On Error Resume Next
+    For k = 1 To 3
+        Set paths = New Collection
+        allDocs = swApp.GetDocuments
+        If IsArray(allDocs) Then
+            For Each item In allDocs
+                Set doc = item
+                If Len(doc.GetPathName) > 0 Then
+                    If Not beforeDocs.Exists(doc.GetPathName) Then  '開始時に開いていなかった文書か確認
+                        paths.Add doc.GetTitle
+                    End If
+                End If
+            Next item
+        End If
+        If paths.Count = 0 Then Exit Sub
+        For Each p In paths
+            swApp.CloseDoc CStr(p)
+        Next p
+    Next k
+End Sub
+
+Public Function DCFirstReferencedView(ByVal swDraw As SldWorks.DrawingDoc, _
+                                       ByRef refModel As SldWorks.ModelDoc2, _
+                                       ByRef configName As String) As Boolean
+    Dim vSheets As Variant, sheet As Variant
+    Dim v As SldWorks.view, ok As Boolean
+    vSheets = swDraw.GetSheetNames
+    If Not IsArray(vSheets) Then Exit Function
+    For Each sheet In vSheets  '全シートを順番に確認
+        ok = swDraw.ActivateSheet(CStr(sheet))
+        If ok Then
+            Set v = swDraw.GetFirstView
+            If Not v Is Nothing Then Set v = v.GetNextView
+            Do While Not v Is Nothing
+                Set refModel = v.ReferencedDocument
+                If Not refModel Is Nothing Then
+                    configName = v.ReferencedConfiguration
+                    If Len(configName) > 0 Then
+                        DCFirstReferencedView = True
+                        Exit Function
+                    End If
+                End If
+                Set v = v.GetNextView
+            Loop
+        End If
+    Next sheet
+End Function
+
+Private Sub DCCreateFolders(ByVal fso As Object, ByVal folderPath As String)
+    Dim parent As String
+    If fso.FolderExists(folderPath) Then Exit Sub
+    parent = fso.GetParentFolderName(folderPath)
+    If Len(parent) > 0 Then
+        If Not fso.FolderExists(parent) Then DCCreateFolders fso, parent
+    End If
+    fso.CreateFolder folderPath
+End Sub
+
+
+'================ 3. 図面検索・部品表（BOM）解析 ================
+
+'============================================================
+' 図面パスの索引を作り、部品表に載る子図番を再帰的に検索する
+'============================================================
+Public Function DCSearchDrawings(ByVal swApp As SldWorks.SldWorks, _
+                                 ByVal rootFolder As String, ByVal rawInput As String, _
+                                 ByVal resultPaths As Collection, ByVal ui As Object) As Boolean
+    Dim fso As Object, fileIndex As Object, queued As Object
+    Dim beforeDocs As Object, jobs As Collection, record As Variant
+    Dim roots As Variant, rawLine As Variant, name As String, key As String
+    Dim matches As Collection, i As Long, p As Variant
+    Dim foundCount As Long, missCount As Long, dupCount As Long
+    Dim msg As String
+    On Error GoTo Failed
+
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If Not fso.FolderExists(rootFolder) Then Err.Raise vbObjectError + 201, , "検索フォルダが存在しません"
+    Set fileIndex = DCNewDictionary()  '図面名からパスを引くための索引
+    Set queued = DCNewDictionary()  '同じ図番の再登録を防止
+    Set jobs = New Collection  '検索待ち図番の一覧
+    Set beforeDocs = DCCaptureOpenDocs(swApp)
+    DCBomScanErrors = 0
+
+    ui.DCProgress 0, 0, "SLDDRW一覧を作成しています"  'ファイル一覧の作成状況を表示
+    DCIndexFolder fso.GetFolder(rootFolder), fso, fileIndex  '全サブフォルダから図面パスを収集
+
+    roots = Split(Replace(Replace(rawInput, vbCrLf, vbLf), vbCr, vbLf), vbLf)
+    For Each rawLine In roots
+        DCQueueNumber jobs, queued, CStr(rawLine), "", 0  '入力図番を検索待ちへ登録
+    Next rawLine
+    If jobs.Count = 0 Then Err.Raise vbObjectError + 202, , "検索する図番を入力してください"
+
+    DCLog "SEARCH", "INFO", "", "", "", "", "", "START", _
+          "SearchFolder=" & rootFolder & " / initial=" & jobs.Count
+
+    ' 検索待ち一覧には子図番・孫図番を順次追加する
+    i = 1
+    Do While i <= jobs.Count  '子孫を追加しながら全件処理
+        record = jobs(i)
+        name = CStr(record(0))
+        key = UCase$(name)
+        ui.DCProgress i - 1, jobs.Count, "検索中: " & name  '現在の検索状況を表示
+
+        If Not fileIndex.Exists(key) Then
+            missCount = missCount + 1
+            DCLog "SEARCH", "WARN", "", "", "", "", "", "NOT_FOUND", _
+                  "図番=" & name, CStr(record(1)), CLng(record(2))
+        Else
+            Set matches = fileIndex.item(key)
+            If matches.Count <> 1 Then  '同名図面が複数なら除外
+                dupCount = dupCount + 1
+                msg = "図番=" & name & " / 同名=" & matches.Count
+                For Each p In matches: msg = msg & " / " & CStr(p): Next p
+                DCLog "SEARCH", "WARN", "", "", "", "", "", "DUPLICATE", _
+                      msg, CStr(record(1)), CLng(record(2))
+            Else
+                resultPaths.Add CStr(matches(1))
+                foundCount = foundCount + 1
+                DCLog "SEARCH", "INFO", CStr(matches(1)), "", "", "", "", "FOUND", _
+                      "図番=" & name, CStr(record(1)), CLng(record(2))
+                DCInspectDrawing swApp, CStr(matches(1)), jobs, queued, _
+                                 CStr(name), CLng(record(2)), beforeDocs
+            End If
+        End If
+        i = i + 1
+        DoEvents
+    Loop
+
+    If DCBomScanErrors > 0 Then  'BOM解析失敗があれば結果を確定しない
+        DCLog "SEARCH", "ERROR", "", "", "", "", "", "INCOMPLETE", _
+              "BOM解析に失敗またはスキップした図面数=" & DCBomScanErrors
+        MsgBox "BOM解析できなかった図面が " & DCBomScanErrors & _
+               " 件あるため、検索結果を確定しません。CSVログを確認してください。", vbExclamation
+        Exit Function
+    End If
+    ui.DCProgress jobs.Count, jobs.Count, "検索完了"  '検索完了を進捗表示
+    DCLog "SEARCH", "INFO", "", "", "", "", "", "END", _
+          "FOUND=" & foundCount & "; NOT_FOUND=" & missCount & "; DUPLICATE=" & dupCount
+    DCSearchDrawings = True
+    Exit Function
+Failed:
+    DCLog "SEARCH", "ERROR", "", "", "", "", "", "ERROR", _
+          Err.number & ": " & Err.Description
+    MsgBox "図面検索に失敗しました。" & vbCrLf & _
+           Err.number & ": " & Err.Description, vbExclamation
+End Function
+
+Private Sub DCQueueNumber(ByVal jobs As Collection, ByVal queued As Object, _
+                          ByVal rawName As String, ByVal parentName As String, _
+                          ByVal depth As Long)
+    Dim name As String
+    name = DCNormalizeNumber(rawName)
+    If Len(name) = 0 Then Exit Sub
+    If queued.Exists(name) Then Exit Sub
+    queued(name) = True
+    jobs.Add Array(name, parentName, depth)  '図番と親図番と階層を登録
+End Sub
+
+Private Sub DCIndexFolder(ByVal folder As Object, ByVal fso As Object, _
+                          ByVal fileIndex As Object)
+    Dim fil As Object, subFolder As Object, key As String, paths As Collection
+    On Error GoTo Failed
+    For Each fil In folder.Files
+        If UCase$(fso.GetExtensionName(fil.name)) = "SLDDRW" Then
+            key = UCase$(fso.GetBaseName(fil.name))
+            If Not fileIndex.Exists(key) Then
+                Set paths = New Collection
+                fileIndex.Add key, paths
+            End If
+            Set paths = fileIndex.item(key)
+            paths.Add CStr(fil.path)  '図面のフルパスを登録
+        End If
+    Next fil
+    For Each subFolder In folder.SubFolders
+        DCIndexFolder subFolder, fso, fileIndex  '下位フォルダも再帰検索
+    Next subFolder
+    Exit Sub
+Failed:
+    Err.Raise vbObjectError + 203, "DCIndexFolder", _
+              "フォルダ列挙失敗: " & folder.path & " / " & Err.Description
+End Sub
+
+Private Sub DCInspectDrawing(ByVal swApp As SldWorks.SldWorks, _
+                             ByVal drawingPath As String, ByVal jobs As Collection, _
+                             ByVal queued As Object, ByVal parentName As String, _
+                             ByVal parentDepth As Long, ByVal sessionDocs As Object)
+    Dim preDocs As Object, swModel As SldWorks.ModelDoc2
+    Dim swDraw As SldWorks.DrawingDoc, v As SldWorks.view
+    Dim vSheets As Variant, sheet As Variant, refName As String
+    Dim isAssembly As Boolean, nBom As Long, ok As Boolean
+    Dim openErr As Long, openWarn As Long
+    On Error GoTo Failed
+    ' 既に開いている図面は未保存変更保護のため解析しない
+    If sessionDocs.Exists(drawingPath) Then
+        DCBomScanErrors = DCBomScanErrors + 1
+        DCLog "SEARCH", "WARN", drawingPath, "", "", "", "", "BOM_SKIPPED", _
+              "検索開始前から開いているためBOMの解析を省略"
+        Exit Sub
+    End If
+    Set preDocs = DCCaptureOpenDocs(swApp)
+    Set swModel = swApp.OpenDoc6(drawingPath, swDocDRAWING, _
+                                 swOpenDocOptions_Silent Or swOpenDocOptions_ReadOnly, _
+                                 "", openErr, openWarn)
+    If swModel Is Nothing Then
+        DCBomScanErrors = DCBomScanErrors + 1
+        DCLog "SEARCH", "ERROR", drawingPath, "", "", "", "", "OPEN_FAILED", CStr(openErr)
+        GoTo Cleanup
+    End If
+    Set swDraw = swModel
+    vSheets = swDraw.GetSheetNames
+    If Not IsArray(vSheets) Then GoTo Cleanup
+
+    ' 全シートの図面ビューからアセンブリ参照の有無を確認する
+    For Each sheet In vSheets
+        ok = swDraw.ActivateSheet(CStr(sheet))
+        If ok Then
+            Set v = swDraw.GetFirstView
+            If Not v Is Nothing Then Set v = v.GetNextView
+            Do While Not v Is Nothing
+                refName = UCase$(v.GetReferencedModelName)
+                If Right$(refName, 7) = ".SLDASM" Then isAssembly = True
+                Set v = v.GetNextView
+            Loop
+        End If
+    Next sheet
+    If Not isAssembly Then GoTo Cleanup
+
+    ' 全シートの部品表を確認する（シートビュー上の表も対象）
+    For Each sheet In vSheets
+        ok = swDraw.ActivateSheet(CStr(sheet))
+        If ok Then
+            Set v = swDraw.GetFirstView
+            Do While Not v Is Nothing
+                DCReadBomsFromView v, jobs, queued, parentName, parentDepth, _
+                                   drawingPath, nBom
+                Set v = v.GetNextView
+            Loop
+        End If
+    Next sheet
+    If nBom = 0 Then
+        DCLog "SEARCH", "WARN", drawingPath, "", "", "", "", "BOM_NONE", "部品表なし"
+    End If
+Cleanup:
+    If Not preDocs Is Nothing Then DCCloseTransientDocs swApp, preDocs
+    Exit Sub
+Failed:
+    DCBomScanErrors = DCBomScanErrors + 1
+    DCLog "SEARCH", "ERROR", drawingPath, "", "", "", "", "BOM_ERROR", _
+          Err.number & " / " & Err.Description
+    Resume Cleanup
+End Sub
+
+Private Sub DCReadBomsFromView(ByVal view As SldWorks.view, _
+                               ByVal jobs As Collection, ByVal queued As Object, _
+                               ByVal parentName As String, ByVal parentDepth As Long, _
+                               ByVal drawingPath As String, ByRef nBom As Long)
+    Dim tbl As SldWorks.TableAnnotation, col As Long, headerRow As Long
+    Dim r As Long, number As String, maxRows As Long
+    Set tbl = view.GetFirstTableAnnotation
+    Do While Not tbl Is Nothing
+        If tbl.Type = swTableAnnotation_BillOfMaterials Then
+            nBom = nBom + 1
+            col = DCGetBomNumberColumn(tbl, headerRow)  '「図番」列を特定
+            If col < 0 Then
+                DCLog "SEARCH", "WARN", drawingPath, "", "", "", "", _
+                      "BOM_NO_COLUMN", "BOMに図番列がありません"
+            Else
+                maxRows = tbl.TotalRowCount
+                For r = headerRow + 1 To maxRows - 1
+                    If Not tbl.RowHidden(r) Then
+                        number = DCNormalizeNumber(CStr(tbl.DisplayedText2(r, col, True)))  '画面に表示されている図番を取得
+                        If Len(number) > 0 Then
+                            DCQueueNumber jobs, queued, number, parentName, parentDepth + 1  '子の図番を次の検索対象に登録
+                        End If
+                    End If
+                Next r
+            End If
+        End If
+        Set tbl = tbl.GetNext
+    Loop
+End Sub
+
+Private Function DCGetBomNumberColumn(ByVal tbl As SldWorks.TableAnnotation, _
+                                      ByRef headerRow As Long) As Long
+    Dim c As Long, r As Long, limit As Long, title As String
+    DCGetBomNumberColumn = -1
+    limit = tbl.TotalRowCount - 1
+    If limit > 4 Then limit = 4
+    For r = 0 To limit
+        For c = 0 To tbl.ColumnCount - 1
+            If Not tbl.ColumnHidden(c) Then
+                title = DCNormalizeHeader(CStr(tbl.DisplayedText2(r, c, True)))
+                If title = "図番" Then
+                    headerRow = r
+                    DCGetBomNumberColumn = c
+                    Exit Function
+                End If
+            End If
+        Next c
+    Next r
+    'Fallback: BOM column title, assuming a single header row.
+    For c = 0 To tbl.ColumnCount - 1
+        If Not tbl.ColumnHidden(c) Then
+            title = DCNormalizeHeader(CStr(tbl.GetColumnTitle2(c, True)))
+            If title = "図番" Then
+                headerRow = 0
+                DCGetBomNumberColumn = c
+                Exit Function
+            End If
+        End If
+    Next c
+End Function
+
+Private Function DCNormalizeHeader(ByVal s As String) As String
+    s = Replace(s, " ", "")
+    s = Replace(s, ChrW$(12288), "")
+    s = Replace(s, vbCr, "")
+    s = Replace(s, vbLf, "")
+    s = Replace(s, vbTab, "")
+    DCNormalizeHeader = Trim$(s)
+End Function
+
+
+'================ 4. 類別変更・クリアと保存 ================
+
+'============================================================
+' 類別変更・クリアとも元の部品／アセンブリ／図面ファイルを保存する
+'============================================================
+Public Sub DCApplyBatch(ByVal swApp As SldWorks.SldWorks, _
+                        ByVal drawingPaths As Collection, ByVal newValue As String, _
+                        ByVal actionName As String, ByVal ui As Object)
+    Dim originalDocs As Object, processedModels As Object
+    Dim p As Variant, result As String, status As String
+    Dim i As Long, okCount As Long, skipCount As Long, errCount As Long
+    Dim stopNow As Boolean
+    On Error GoTo Failed
+    If drawingPaths Is Nothing Then Exit Sub  '検索対象が未設定なら中止
+    If drawingPaths.Count = 0 Then Exit Sub  '検索結果がなければ終了
+
+    Set originalDocs = DCCaptureOpenDocs(swApp)  'マクロ実行前の文書を記録
+    Set processedModels = DCNewDictionary()
+    DCLog actionName, "INFO", "", "", "", "", newValue, "START", _
+          "対象図面=" & drawingPaths.Count
+    i = 0  '処理件数を初期化
+    For Each p In drawingPaths  '検索された図面を順番に処理
+        ui.DCProgress i, drawingPaths.Count, _
+                      actionName & ": " & DCGetBaseName(CStr(p))
+        stopNow = False
+        result = DCApplyOne(swApp, CStr(p), newValue, actionName, _
+                            originalDocs, processedModels, stopNow)
+        Select Case Left$(result, 4)
+            Case "OK: ": okCount = okCount + 1
+            Case "SKIP": skipCount = skipCount + 1
+            Case Else: errCount = errCount + 1
+        End Select
+        i = i + 1  '完了件数を更新
+        ui.DCProgress i, drawingPaths.Count, result & " / " & DCGetBaseName(CStr(p))  '進捗率と結果を表示
+        DoEvents
+        If stopNow Then Exit For
+    Next p
+    DCLog actionName, IIf(stopNow, "ERROR", "INFO"), "", "", "", "", newValue, _
+          "END", "OK=" & okCount & " / SKIP=" & skipCount & _
+          " / ERROR=" & errCount & " / STOP=" & stopNow
+    status = "対象=" & drawingPaths.Count & " / 処理済=" & i & _
+             vbCrLf & "成功=" & okCount & " / スキップ=" & skipCount & _
+             " / エラー=" & errCount
+    If stopNow Then status = status & vbCrLf & _
+        "重大なエラーで停止しました。開いている図面・モデルを確認してください。"
+    MsgBox status, IIf(stopNow, vbCritical, vbInformation), actionName  '処理件数と成否を通知
+    Exit Sub
+Failed:
+    DCLog actionName, "ERROR", "", "", "", "", newValue, "FATAL", _
+          Err.number & ": " & Err.Description
+    MsgBox "一括処理エラー: " & Err.number & vbCrLf & Err.Description, vbCritical
+End Sub
+
+
+
+
+'============================================================
+' DCApplyOne v1.2.7：検索前から存在する非表示モデルも承認付きで処理
+' ※この関数をUserForm内の既存DCApplyOneと丸ごと置き換える
+'============================================================
+Private Function DCApplyOne(ByVal swApp As SldWorks.SldWorks, _
+                            ByVal drawingPath As String, ByVal newValue As String, _
+                            ByVal actionName As String, ByVal sessionDocs As Object, _
+                            ByVal processedModels As Object, _
+                            ByRef stopNow As Boolean) As String
+
+    Dim beforeDocs As Object '図面を開く前の文書一覧
+    Dim swDrawingModel As SldWorks.ModelDoc2 '処理図面
+    Dim swDraw As SldWorks.DrawingDoc '図面オブジェクト
+    Dim swRef As SldWorks.ModelDoc2 '参照モデル
+    Dim swOpenedModel As SldWorks.ModelDoc2 '明示的に開いた参照モデル
+    Dim propMgr As SldWorks.CustomPropertyManager '構成固有プロパティ
+    Dim configName As String, key As String, modelPath As String
+    Dim oldValue As String, resolved As String, checkValue As String
+    Dim wasResolved As Boolean, linked As Boolean
+    Dim getResult As Long, setResult As Long, modelType As Long
+    Dim openErr As Long, openWarn As Long, modelOpenErr As Long, modelOpenWarn As Long
+    Dim saveErr As Long, saveWarn As Long, ok As Boolean
+    Dim modified As Boolean, modelSaved As Boolean, drawingSaved As Boolean
+    Dim wasLoaded As Boolean, wasVisible As Boolean, wasDirty As Boolean
+    Dim searchLoaded As Boolean, preSearchLoaded As Boolean '読込経緯を記録
+    Dim approvedDirty As Boolean, approvedPreSearch As Boolean '非表示モデルの自動承認状況
+    Dim result As String, logLevel As String, fso As Object
+
+    On Error GoTo Failed
+    result = "ERROR: 不明な失敗"
+    Set fso = CreateObject("Scripting.FileSystemObject")
+
+    If Not fso.FileExists(drawingPath) Then '図面が存在しない場合は除外
+        result = "SKIP: 図面ファイルなし"
+        GoTo Cleanup
+    End If
+
+    Set beforeDocs = DCCaptureOpenDocs(swApp) '今から開く前の状態を保持
+    If sessionDocs.Exists(drawingPath) Or beforeDocs.Exists(drawingPath) Then
+        result = "SKIP: 図面が既に開かれています" 'ユーザーの図面を保護
+        GoTo Cleanup
+    End If
+
+    Set swDrawingModel = swApp.OpenDoc6( _
+        drawingPath, swDocDRAWING, swOpenDocOptions_Silent, "", openErr, openWarn)
+    If swDrawingModel Is Nothing Then
+        result = "ERROR: 図面OpenDoc6失敗(" & openErr & ")"
+        GoTo Cleanup
+    End If
+    If swDrawingModel.IsOpenedReadOnly Then
+        result = "SKIP: 図面が読み取り専用"
+        GoTo Cleanup
+    End If
+
+    Set swDraw = swDrawingModel
+    If Not DCFirstReferencedView(swDraw, swRef, configName) Then '参照モデルと構成を取得
+        result = "SKIP: 参照モデル/構成を取得できません"
+        GoTo Cleanup
+    End If
+    modelPath = swRef.GetPathName
+    If Len(modelPath) = 0 Then
+        result = "SKIP: 参照モデルのパスなし"
+        GoTo Cleanup
+    End If
+    modelType = swRef.GetType
+    If modelType <> swDocPART And modelType <> swDocASSEMBLY Then
+        result = "SKIP: 参照モデルの種類が対象外"
+        GoTo Cleanup
+    End If
+
+    '検索前から読込済みの非表示モデルは保存を自動承認（他の未保存変更も保存され得る）
+    If mSearchStartDocs Is Nothing Then
+        result = "SKIP: 検索前の文書情報がありません。再検索してください"
+        GoTo Cleanup
+    End If
+    preSearchLoaded = mSearchStartDocs.Exists(modelPath) '検索前からメモリに存在したか
+    wasLoaded = beforeDocs.Exists(modelPath) '図面を開く直前から存在したか
+    If Not mSearchLoadedDocs Is Nothing Then searchLoaded = mSearchLoadedDocs.Exists(modelPath)
+    If preSearchLoaded Or wasLoaded Then
+        wasVisible = swRef.Visible '独立したウィンドウがあるモデルは保護
+        wasDirty = swRef.GetSaveFlag '未保存変更があるかを記録
+        If wasVisible Then
+            result = "SKIP: 参照モデルがウィンドウで開かれています"
+            GoTo Cleanup
+        End If
+        If preSearchLoaded Or wasDirty Then
+            approvedPreSearch = preSearchLoaded '検索前から読込済みのモデルを自動承認
+            approvedDirty = wasDirty '未保存変更のある非表示モデルを自動承認
+            Debug.Print "AUTO APPROVE: " & modelPath & " / PreSearch=" & _
+                        CStr(preSearchLoaded) & " / Dirty=" & CStr(wasDirty)
+        End If
+    End If
+    If swRef.IsOpenedReadOnly Then
+        result = "SKIP: 参照モデルが読み取り専用"
+        GoTo Cleanup
+    End If
+
+    '対象モデルを明示的に取得する。既に参照としてロード済みなら同じモデルを使う
+    modelOpenErr = 0: modelOpenWarn = 0
+    Set swOpenedModel = swApp.OpenDoc6( _
+        modelPath, modelType, swOpenDocOptions_Silent, "", modelOpenErr, modelOpenWarn)
+    If swOpenedModel Is Nothing Then
+        result = "ERROR: 参照モデルOpenDoc6失敗(" & modelOpenErr & ")"
+        GoTo Cleanup
+    End If
+    If StrComp(swOpenedModel.GetPathName, modelPath, vbTextCompare) <> 0 Then
+        result = "STOP: 参照モデルのパス不一致"
+        stopNow = True
+        GoTo Cleanup
+    End If
+    If swOpenedModel.IsOpenedReadOnly Then
+        result = "SKIP: 参照モデルが読み取り専用"
+        GoTo Cleanup
+    End If
+    If (wasLoaded Or preSearchLoaded) And swOpenedModel.GetSaveFlag Then
+        If Not approvedDirty Then 'OpenDoc6後に新たに未保存状態となった場合も自動承認
+            approvedDirty = True
+            Debug.Print "AUTO APPROVE AFTER OPEN: " & modelPath
+        End If
+    End If
+
+    Set swRef = swOpenedModel
+    key = UCase$(modelPath) & "|" & UCase$(configName)
+    Set propMgr = swRef.Extension.CustomPropertyManager(configName)
+    getResult = propMgr.Get6(DC_PROP_NAME, False, oldValue, resolved, wasResolved, linked)
+    If getResult = swCustomInfoGetResult_NotPresent Then
+        result = "SKIP: 類別プロパティなし"
+        GoTo Cleanup
+    End If
+    If linked Then
+        result = "SKIP: 類別がリンク式のため変更しません"
+        GoTo Cleanup
+    End If
+
+    If Not processedModels.Exists(key) Then '同じモデル・同じ構成は一度だけ変更
+        If oldValue <> newValue Then
+            modified = True '書換え後の異常時は文書を閉じずに停止
+            setResult = propMgr.Set2(DC_PROP_NAME, newValue)
+            If setResult <> swCustomInfoSetResult_OK Then
+                result = "STOP: Set2失敗(" & setResult & ")"
+                stopNow = True
+                GoTo Cleanup
+            End If
+            getResult = propMgr.Get6(DC_PROP_NAME, False, checkValue, resolved, wasResolved, linked)
+            If getResult = swCustomInfoGetResult_NotPresent Or checkValue <> newValue Then
+                result = "STOP: Set2後の照合失敗"
+                stopNow = True
+                GoTo Cleanup
+            End If
+
+            '非表示の参照モデルでも保存できるよう、アクティブ化せずModelDoc2.Save3を使う
+            swRef.ForceRebuild3 False
+            saveErr = 0: saveWarn = 0
+            ok = swRef.Save3(swSaveAsOptions_Silent, saveErr, saveWarn)
+            Debug.Print "MODEL SAVE: OK=" & CStr(ok) & " / Err=" & saveErr & " / Warn=" & saveWarn
+            If (ok = False) Or (saveErr <> 0) Then 'VBAのTrueとSW BOOLの差を回避
+                result = "STOP: モデル保存失敗(OK=" & CStr(ok) & ", Err=" & saveErr & ", Warn=" & saveWarn & ")"
+                stopNow = True
+                GoTo Cleanup
+            End If
+            modelSaved = True
+        End If
+        processedModels.Add key, True '成功後に処理済みとして登録
+    End If
+
+    swDrawingModel.ForceRebuild3 False '類別変更を図面に反映
+    saveErr = 0: saveWarn = 0
+    ok = swDrawingModel.Save3(swSaveAsOptions_Silent, saveErr, saveWarn)
+    Debug.Print "DRAWING SAVE: OK=" & CStr(ok) & " / Err=" & saveErr & " / Warn=" & saveWarn
+    If (ok = False) Or (saveErr <> 0) Then
+        result = "STOP: 図面保存失敗(OK=" & CStr(ok) & ", Err=" & saveErr & ", Warn=" & saveWarn & ")"
+        stopNow = True
+        GoTo Cleanup
+    End If
+    drawingSaved = True
+    result = "OK: 変更・保存済み"
+
+Cleanup:
+    logLevel = "ERROR"
+    If Left$(result, 2) = "OK" Then logLevel = "INFO"
+    If Left$(result, 4) = "SKIP" Then logLevel = "WARN"
+    DCLog actionName, logLevel, drawingPath, modelPath, configName, oldValue, newValue, _
+          result, "ModelSaved=" & CStr(modelSaved) & "; DrawingSaved=" & CStr(drawingSaved) & _
+          "; Modified=" & CStr(modified) & "; WasLoaded=" & CStr(wasLoaded) & _
+          "; WasVisible=" & CStr(wasVisible) & "; WasDirty=" & CStr(wasDirty) & _
+          "; PreSearchLoaded=" & CStr(preSearchLoaded) & "; SearchLoaded=" & CStr(searchLoaded) & _
+          "; AutoApprovedPreSearch=" & CStr(approvedPreSearch) & "; AutoApprovedDirty=" & CStr(approvedDirty) & _
+          "; SaveErr=" & CStr(saveErr) & "; SaveWarn=" & CStr(saveWarn)
+    If Not stopNow Then
+        If Not beforeDocs Is Nothing Then DCCloseTransientDocs swApp, beforeDocs
+    End If
+    DCApplyOne = result
+    Exit Function
+
+Failed:
+    result = "ERROR: " & Err.number & " / " & Err.Description
+    If modified Or modelSaved Then
+        result = "STOP: " & result
+        stopNow = True
+    End If
+    Resume Cleanup
+End Function
+
+
+
+
